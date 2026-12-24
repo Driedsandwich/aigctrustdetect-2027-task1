@@ -1,0 +1,11 @@
+# Python 3.12. Install torch first from the CUDA 12.6 index (see README.md).
+torch==2.8.0
+transformers==4.51.3
+tokenizers==0.21.1
+huggingface-hub==0.32.6
+safetensors==0.5.3
+peft==0.15.2
+accelerate==1.6.0
+numpy==2.2.6
+regex==2025.9.1
+pytest==8.4.2

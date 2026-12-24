@@ -1,0 +1,91 @@
+\documentclass[10pt,a4paper]{article}
+\usepackage[margin=2.2cm]{geometry}
+\usepackage{booktabs,microtype,amsmath}
+\usepackage[hidelinks,pdfauthor={},pdftitle={},pdfcreator={},pdfproducer={}]{hyperref}
+\setlength{\parskip}{0.35em}\setlength{\parindent}{0pt}
+\title{\vspace{-1.5em}Two seeds of a LoRA-tuned Qwen3-1.7B for three-way\\ multilingual LLM-text detection\\[0.3em]
+\large Technical report, AIGCTrustDetect 2027 Task 1, Phase 2}
+\author{Team \texttt{unknowingsolver}}
+\date{25 December 2026}
+\begin{document}\maketitle\vspace{-1em}
+
+\section*{Summary}
+The task is to label one text as human-written (0), LLM-generated (1) or human-written and then refined by an LLM (2).
+We fine-tune Qwen3-1.7B-Base as a three-way sequence classifier with LoRA, using only the official training file and perturbations of its own texts.
+We train the model twice with different seeds and average the class probabilities with equal weight.
+The task is scored by macro-F1 in two phases: Phase 1 returns scores for development, and Phase 2 decides the ranking. The averaged system reaches 0.9750 on a held-out fold of the training data and 0.9454 on the Phase 1 test set.
+Code: \url{https://github.com/Driedsandwich/aigctrustdetect-2027-task1}.
+
+\section{Data}
+\textbf{Source.} The official \texttt{train.json} has 19,200 groups. Each group holds one human, one generated and one refined text, 57,600 texts in total. No other text was used. The only external component is the public pretrained model.
+
+\textbf{Split.} Each group is assigned to one of five folds by the MD5 hash of its \texttt{group\_id}, so the three texts of a group always stay together. Both submitted models train on folds 1 to 4 (46,110 texts) and are validated on fold 0 (11,490 texts).
+
+\textbf{Languages.} The training file carries no language field. To build the language-removal experiments of Section~\ref{sec:choice}, we infer the language of a group from its script and from common function words. By this rule almost all groups fall into Arabic, Chinese, English, French, German and Portuguese, while the task description also lists Russian and Spanish. The inferred language is never given to the model.
+
+\textbf{Perturbations.} To make the model less dependent on surface details, each training text is selected with probability 0.5 each time it is read, and one of three operations, chosen uniformly, is applied:
+(a) up to 5\% of characters (target 2--5\%) are replaced by look-alikes from a fixed table or swapped with a neighbour;
+(b) each whitespace run and punctuation mark is replaced with probability 0.3, for example a space by a tab or by nothing, or a comma by its full-width form;
+(c) the sentences are shuffled.
+The label is kept. Texts receive no other cleaning or normalisation.
+
+\section{Model and training}
+\textbf{Model.} Qwen3-1.7B-Base (Hugging Face revision \texttt{ea980cb0a6c2ae4b936e82123acc929f1cec04c1}) with a linear classification head on the last non-padding token and three outputs. LoRA has rank 16, $\alpha=32$ and dropout 0.05, on the query, key, value, output, gate, up and down projections. With the head, 17.4 million parameters are trained.
+
+\textbf{Input window.} Each time a training text is read, one new random window is cut from it: a random start and a length drawn between 128 and 256 tokens, capped at the length of the text.
+
+\textbf{Optimisation.} AdamW with a learning rate of $2\times10^{-4}$, linear warm-up over the first 6\% of updates and linear decay towards zero; 32 texts per update (two micro-batches of 16); 2,200 updates, about 1.5 passes over the training folds; gradient norm clipped at 1.0; cross-entropy loss; 16-bit mixed precision. Seeds 42 and 43 change the head initialisation, data order, windows, perturbations and dropout. Each run was set to 2,200 updates before it started, and its final weights are used without early stopping.
+
+\textbf{Hardware.} Two Tesla T4 GPUs on Kaggle, 3.1 and 3.2 hours per model. Software: Python 3.12, PyTorch 2.8.0, Transformers 4.51.3, PEFT 0.15.2.
+
+\section{Inference}
+Each test text is processed on its own.
+\begin{enumerate}\setlength{\itemsep}{0pt}
+\item Tokenise the whole text. If it has more than 256 tokens, take three windows of 256 tokens: the first, the last and the one centred between them. Otherwise use the whole text.
+\item Compute class probabilities for each window with softmax and average them over windows.
+\item Average the probabilities of the two models with equal weight and return the class with the highest mean.
+\end{enumerate}
+The averaged probabilities are not adjusted by thresholds or class priors, and nothing is computed across test texts. The Phase 2 predictions use the same frozen weights as our last Phase 1 submission. We chose this system before the Phase 2 test set was released.
+
+\section{How the system was chosen}\label{sec:choice}
+Models were compared on the training data and, where stated, by the scores returned in Phase 1, which the rules provide for development. Nothing else was taken from Phase 1. We did not use Phase 1 or Phase 2 texts, or the distribution of our predictions on them, to train or adjust anything.
+
+\textbf{Unseen languages.} Our first submission, XLM-RoBERTa-large with a 512-token window, scored 0.9624 on fold 0 but 0.9226 on the Phase 1 test set. One possible reason was that Russian and Spanish are almost absent from the training file. We cannot test on them directly, so we imitated the situation: we removed all fine-tuning texts of one common language and validated on that language (Table~\ref{tab:holdout}). Qwen3-1.7B did better on both languages we tried. Both languages do occur in the pretraining data of these models, and Qwen may have seen much more Chinese than XLM-RoBERTa. We therefore relied mainly on Arabic when choosing the model and its settings.
+
+\begin{table}[h]\centering\small
+\begin{tabular}{lcc}\toprule
+Model (1,000 updates, 256-token window) & Chinese held out (1,812) & Arabic held out (1,872)\\\midrule
+XLM-RoBERTa-large & 0.627 & 0.880\\
+XLM-RoBERTa-large + perturbations, warm-up and decay & 0.646 & 0.921\\
+Qwen3-1.7B, LoRA + perturbations, warm-up and decay & \textbf{0.945} & \textbf{0.934}\\\bottomrule
+\end{tabular}
+\caption{Macro-F1 on fold-0 texts of a language removed from fine-tuning. Number of texts in parentheses.}\label{tab:holdout}\end{table}
+
+\textbf{Window and training length.} With Arabic held out, a 1,024-token window did not help (0.932 against 0.934). Raising the number of updates from 1,000 to 2,200 did (0.944).
+
+\textbf{Second seed.} The seed-42 model was our main system, so before scoring the average we set two conditions: it had to beat the seed-42 model on fold 0, and then on Phase 1. It met both (Table~\ref{tab:main}). On fold 0 the gain is 0.0030, with a 95\% interval of $[0.0014, 0.0047]$ from 2,000 bootstrap resamples of whole groups. We tried no other averaging ratio. On Phase 1 the gain is 0.0044. The two systems give different labels to only 60 of 3,000 texts, and we have no labels to test whether this gain is more than chance.
+
+\begin{table}[h]\centering\small
+\begin{tabular}{lccccc}\toprule
+ & \multicolumn{4}{c}{Fold 0 (11,490 texts)} & Phase 1\\\cmidrule(lr){2-5}
+System & macro-F1 & human & generated & refined & macro-F1\\\midrule
+XLM-RoBERTa-large, one model & 0.9624 & -- & -- & -- & 0.9226\\
+XLM-RoBERTa-large, mean of five models$^{*}$ & -- & -- & -- & -- & 0.9114\\
+Qwen3-1.7B, seed 42 & 0.9720 & 0.9622 & 0.9965 & 0.9573 & 0.9410\\
+Qwen3-1.7B, seed 43 & 0.9741 & 0.9649 & 0.9964 & 0.9610 & --\\
+\textbf{Mean of both seeds (Phase 2 system)} & \textbf{0.9750} & 0.9662 & 0.9966 & 0.9621 & \textbf{0.9454}\\\bottomrule
+\end{tabular}
+\caption{Validation scores with F1 per class, and Phase 1 scores returned by Codabench. $^{*}$One model per fold, each trained on the other four folds.}\label{tab:main}\end{table}
+
+\section{Remaining errors and limits}
+On fold 0 the mean makes 287 errors. Of these, 193 are refined texts labelled as human and 68 are human texts labelled as refined, so telling refined text from human text is the main weakness. By inferred language, macro-F1 ranges from 0.949 (German) to 0.989 (English).
+Russian and Spanish could not be validated, because the training file has too few such texts.
+The Phase 1 score is still about 0.03 below validation. Changing the model family narrowed the gap but did not close it, and we have not identified the rest of the cause.
+Both fold 0 and the Phase 1 scores were used to choose the system, so both scores in the last row of Table~\ref{tab:main} are likely to be optimistic.
+
+\section{Reproducing the prediction}
+The repository has the code, pinned package versions and commands. In short: \texttt{scripts/fetch\_data.sh} downloads the official files and checks their SHA-256 hashes; \texttt{scripts/train.sh 42} and \texttt{scripts/train.sh 43} train the two models; \texttt{scripts/predict.sh} scores \texttt{testp2.json} with both models and writes the averaged labels to \texttt{runs/prediction.json}. The trained weights are not distributed, so a full rerun trains the models again. Because GPU arithmetic is not fully deterministic, a rerun should give close scores but can change some borderline labels. The repository links to the official data and contains no copy of it.
+
+\section*{Use of AI tools}
+AI assistants were used to write code and to draft this report.
+\end{document}
